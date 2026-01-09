@@ -1,11 +1,17 @@
 import React, { createContext, useContext, useReducer, useEffect, useCallback } from 'react';
+import { Alert } from 'react-native';
 import type { Task, TaskFormData } from '@/types/task';
-import { loadTasks, saveTasks } from '@/utils/storage';
-import { generateId, formatDateKey, sortTasksChronologically } from '@/utils/date-utils';
+import { formatDateKey, sortTasksChronologically } from '@/utils/date-utils';
 import {
   scheduleTaskNotifications,
   cancelTaskNotifications,
 } from '@/utils/notification-service';
+import { useAuth } from './auth-context';
+import * as taskService from '@/services/task-service';
+
+function showError(message: string) {
+  Alert.alert('Error', message);
+}
 
 interface TaskState {
   tasks: Task[];
@@ -18,8 +24,6 @@ type TaskAction =
   | { type: 'ADD_TASK'; payload: Task }
   | { type: 'UPDATE_TASK'; payload: Task }
   | { type: 'DELETE_TASK'; payload: string }
-  | { type: 'TOGGLE_STATUS'; payload: { id: string; notificationIds: null } }
-  | { type: 'RESTORE_TASK'; payload: string }
   | { type: 'SELECT_DATE'; payload: string }
   | { type: 'SET_LOADING'; payload: boolean };
 
@@ -36,29 +40,6 @@ function taskReducer(state: TaskState, action: TaskAction): TaskState {
       };
     case 'DELETE_TASK':
       return { ...state, tasks: state.tasks.filter(t => t.id !== action.payload) };
-    case 'TOGGLE_STATUS':
-      return {
-        ...state,
-        tasks: state.tasks.map(t =>
-          t.id === action.payload.id
-            ? {
-                ...t,
-                status: 'done' as const,
-                notificationIds: null,
-                updatedAt: new Date().toISOString(),
-              }
-            : t
-        ),
-      };
-    case 'RESTORE_TASK':
-      return {
-        ...state,
-        tasks: state.tasks.map(t =>
-          t.id === action.payload
-            ? { ...t, status: 'pending' as const, updatedAt: new Date().toISOString() }
-            : t
-        ),
-      };
     case 'SELECT_DATE':
       return { ...state, selectedDate: action.payload };
     case 'SET_LOADING':
@@ -85,85 +66,144 @@ interface TaskContextValue {
 const TaskContext = createContext<TaskContextValue | null>(null);
 
 export function TaskProvider({ children }: { children: React.ReactNode }) {
+  const { user } = useAuth();
   const [state, dispatch] = useReducer(taskReducer, {
     tasks: [],
     selectedDate: formatDateKey(new Date()),
     isLoading: true,
   });
 
+  // Load tasks from Supabase when user is available
   useEffect(() => {
-    loadTasks().then(tasks => {
-      dispatch({ type: 'LOAD_TASKS', payload: tasks });
-    });
-  }, []);
-
-  useEffect(() => {
-    if (!state.isLoading) {
-      saveTasks(state.tasks);
-    }
-  }, [state.tasks, state.isLoading]);
-
-  const addTask = useCallback(async (data: TaskFormData): Promise<Task> => {
-    const now = new Date().toISOString();
-    const task: Task = {
-      id: generateId(),
-      title: data.title,
-      dueDate: data.dueDate,
-      dueTime: data.dueTime,
-      status: 'pending',
-      notes: data.notes,
-      notificationIds: null,
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    if (task.dueTime) {
-      const notificationIds = await scheduleTaskNotifications(task);
-      task.notificationIds = notificationIds;
+    if (!user) {
+      dispatch({ type: 'LOAD_TASKS', payload: [] });
+      return;
     }
 
-    dispatch({ type: 'ADD_TASK', payload: task });
-    return task;
-  }, []);
+    dispatch({ type: 'SET_LOADING', payload: true });
+    taskService
+      .fetchTasks(user.id)
+      .then(tasks => {
+        dispatch({ type: 'LOAD_TASKS', payload: tasks });
+      })
+      .catch(error => {
+        console.error('Failed to load tasks:', error);
+        dispatch({ type: 'LOAD_TASKS', payload: [] });
+      });
+  }, [user]);
 
-  const updateTask = useCallback(async (task: Task): Promise<void> => {
-    const existingTask = state.tasks.find(t => t.id === task.id);
-    if (existingTask?.notificationIds) {
-      await cancelTaskNotifications(existingTask.notificationIds);
-    }
+  const addTask = useCallback(
+    async (data: TaskFormData): Promise<Task> => {
+      if (!user) throw new Error('User not authenticated');
 
-    const updatedTask = { ...task, updatedAt: new Date().toISOString() };
+      try {
+        // Create task in database
+        const task = await taskService.createTask(user.id, data);
 
-    if (updatedTask.dueTime && updatedTask.status === 'pending') {
-      const notificationIds = await scheduleTaskNotifications(updatedTask);
-      updatedTask.notificationIds = notificationIds;
-    } else {
-      updatedTask.notificationIds = null;
-    }
+        // Schedule notifications locally if time is set
+        if (task.dueTime) {
+          const notificationIds = await scheduleTaskNotifications(task);
+          task.notificationIds = notificationIds;
+        }
 
-    dispatch({ type: 'UPDATE_TASK', payload: updatedTask });
-  }, [state.tasks]);
+        dispatch({ type: 'ADD_TASK', payload: task });
+        return task;
+      } catch (error) {
+        showError('Failed to create task. Please try again.');
+        throw error;
+      }
+    },
+    [user]
+  );
 
-  const deleteTask = useCallback(async (id: string): Promise<void> => {
-    const task = state.tasks.find(t => t.id === id);
-    if (task?.notificationIds) {
-      await cancelTaskNotifications(task.notificationIds);
-    }
-    dispatch({ type: 'DELETE_TASK', payload: id });
-  }, [state.tasks]);
+  const updateTask = useCallback(
+    async (task: Task): Promise<void> => {
+      try {
+        // Cancel existing notifications
+        const existingTask = state.tasks.find(t => t.id === task.id);
+        if (existingTask?.notificationIds) {
+          await cancelTaskNotifications(existingTask.notificationIds);
+        }
 
-  const completeTask = useCallback(async (id: string): Promise<void> => {
-    const task = state.tasks.find(t => t.id === id);
-    if (task?.notificationIds) {
-      await cancelTaskNotifications(task.notificationIds);
-    }
-    dispatch({ type: 'TOGGLE_STATUS', payload: { id, notificationIds: null } });
-  }, [state.tasks]);
+        // Update task in database
+        const updatedTask = await taskService.updateTask(task.id, {
+          title: task.title,
+          notes: task.notes,
+          dueDate: task.dueDate,
+          dueTime: task.dueTime,
+          status: task.status,
+        });
+
+        // Reschedule notifications if needed
+        if (updatedTask.dueTime && updatedTask.status === 'pending') {
+          const notificationIds = await scheduleTaskNotifications(updatedTask);
+          updatedTask.notificationIds = notificationIds;
+        }
+
+        dispatch({ type: 'UPDATE_TASK', payload: updatedTask });
+      } catch (error) {
+        showError('Failed to update task. Please try again.');
+        throw error;
+      }
+    },
+    [state.tasks]
+  );
+
+  const deleteTask = useCallback(
+    async (id: string): Promise<void> => {
+      try {
+        // Cancel notifications
+        const task = state.tasks.find(t => t.id === id);
+        if (task?.notificationIds) {
+          await cancelTaskNotifications(task.notificationIds);
+        }
+
+        // Delete from database
+        await taskService.deleteTask(id);
+
+        dispatch({ type: 'DELETE_TASK', payload: id });
+      } catch (error) {
+        showError('Failed to delete task. Please try again.');
+        throw error;
+      }
+    },
+    [state.tasks]
+  );
+
+  const completeTask = useCallback(
+    async (id: string): Promise<void> => {
+      try {
+        // Cancel notifications
+        const task = state.tasks.find(t => t.id === id);
+        if (task?.notificationIds) {
+          await cancelTaskNotifications(task.notificationIds);
+        }
+
+        // Update status in database
+        const updatedTask = await taskService.toggleTaskStatus(id, 'done');
+        updatedTask.notificationIds = null;
+
+        dispatch({ type: 'UPDATE_TASK', payload: updatedTask });
+      } catch (error) {
+        showError('Failed to complete task. Please try again.');
+        throw error;
+      }
+    },
+    [state.tasks]
+  );
 
   const restoreTask = useCallback(async (id: string): Promise<void> => {
-    dispatch({ type: 'RESTORE_TASK', payload: id });
-    // Note: We don't reschedule notifications when restoring
-    // User would need to edit the task to set new time if desired
+    try {
+      // Update status in database
+      const updatedTask = await taskService.toggleTaskStatus(id, 'pending');
+
+      dispatch({ type: 'UPDATE_TASK', payload: updatedTask });
+      // Note: We don't reschedule notifications when restoring
+      // User would need to edit the task to set new time if desired
+    } catch (error) {
+      showError('Failed to restore task. Please try again.');
+      throw error;
+    }
   }, []);
 
   const selectDate = useCallback((date: string): void => {

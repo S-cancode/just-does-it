@@ -1,15 +1,24 @@
-import { StyleSheet, View, Pressable } from 'react-native';
+import { StyleSheet, View, Pressable, Alert } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { ThemedView } from '@/components/themed-view';
 import { ThemedText } from '@/components/themed-text';
 import { useThemeColor } from '@/hooks/use-theme-color';
 import { useSettings } from '@/context/settings-context';
+import { useAuth } from '@/context/auth-context';
 
 export default function SettingsScreen() {
   const backgroundColor = useThemeColor({}, 'background');
   const tintColor = useThemeColor({}, 'tint');
   const { viewMode, setViewMode } = useSettings();
+  const { user, signOut } = useAuth();
+
+  const handleSignOut = () => {
+    Alert.alert('Sign Out', 'Are you sure you want to sign out?', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Sign Out', style: 'destructive', onPress: signOut },
+    ]);
+  };
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor }]} edges={['top']}>
@@ -71,6 +80,19 @@ export default function SettingsScreen() {
             You will receive a reminder 15 minutes before and at the due time.
           </ThemedText>
         </ThemedView>
+
+        <ThemedView style={styles.section}>
+          <ThemedText style={styles.sectionTitle}>Account</ThemedText>
+
+          <View style={styles.settingRow}>
+            <ThemedText>Email</ThemedText>
+            <ThemedText style={styles.settingValue}>{user?.email}</ThemedText>
+          </View>
+
+          <Pressable style={styles.signOutButton} onPress={handleSignOut}>
+            <ThemedText style={styles.signOutText}>Sign Out</ThemedText>
+          </Pressable>
+        </ThemedView>
       </View>
     </SafeAreaView>
   );
@@ -130,5 +152,16 @@ const styles = StyleSheet.create({
     opacity: 0.5,
     marginTop: 12,
     lineHeight: 18,
+  },
+  signOutButton: {
+    marginTop: 16,
+    padding: 16,
+    backgroundColor: '#ff3b30',
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  signOutText: {
+    color: '#fff',
+    fontWeight: '600',
   },
 });

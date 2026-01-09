@@ -73,10 +73,6 @@ export function formatTime(time: string): string {
   return `${displayHours}:${String(minutes).padStart(2, '0')} ${period}`;
 }
 
-export function generateId(): string {
-  return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-}
-
 /**
  * Sort tasks chronologically by due date/time.
  * Primary: dueDate ascending (tasks without dueDate go last)
